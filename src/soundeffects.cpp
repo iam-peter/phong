@@ -91,8 +91,10 @@ EM_JS(void, phong_setup_audio, (), {
     });
 });
 
-// start is seconds from now, or with absolute a time on the audio clock
-EM_JS(void, phong_play_tone, (int waveform, double start, int absolute, double duration, double from,
+// start is seconds from now, or for music a time on the audio clock. Music
+// goes through its own bus, which stopping it cuts off with the notes that
+// are still queued.
+EM_JS(void, phong_play_tone, (int waveform, double start, int music, double duration, double from,
                               double to, double volume), {
     const context = globalThis.phongAudio;
     if (!context)
@@ -101,7 +103,15 @@ EM_JS(void, phong_play_tone, (int waveform, double start, int absolute, double d
     if (context.state !== "running")
         context.resume();
 
-    const time = absolute ? Math.max(start, context.currentTime) : context.currentTime + start;
+    const time = music ? Math.max(start, context.currentTime) : context.currentTime + start;
+    let output = context.destination;
+    if (music) {
+        if (!globalThis.phongMusic) {
+            globalThis.phongMusic = context.createGain();
+            globalThis.phongMusic.connect(context.destination);
+        }
+        output = globalThis.phongMusic;
+    }
     let source;
     if (waveform === 4) {
         // Noise from a looped buffer, slower playback darkens it like the
@@ -131,9 +141,21 @@ EM_JS(void, phong_play_tone, (int waveform, double start, int absolute, double d
     gain.gain.exponentialRampToValueAtTime(0.0001, time + duration);
 
     source.connect(gain);
-    gain.connect(context.destination);
+    gain.connect(output);
     source.start(time);
     source.stop(time + duration + 0.05);
+});
+
+// Fades out the music bus, the next music note starts a new one
+EM_JS(void, phong_stop_music, (), {
+    const context = globalThis.phongAudio;
+    const bus = globalThis.phongMusic;
+    globalThis.phongMusic = null;
+    if (!context || !bus)
+        return;
+    // Quickly, but not so abrupt that it clicks
+    bus.gain.setTargetAtTime(0, context.currentTime, 0.01);
+    setTimeout(() => bus.disconnect(), 100);
 });
 
 // The audio clock, -1 while there is no running context
@@ -182,6 +204,7 @@ public:
         }
         else {
             m_timer.stop();
+            phong_stop_music();
         }
     }
 
@@ -198,9 +221,10 @@ private:
         }
         else if (m_nextStep < now) {
             // The page stalled for longer than the lookahead, or the tab was
-            // in the background. The steps that are past are dropped, the
+            // in the background. The steps that are over are dropped, the
+            // one still going starts late, as it may hold a long note, the
             // others stay on the beat.
-            const int missed = int(std::ceil((now - m_nextStep) / duration));
+            const int missed = int(std::floor((now - m_nextStep) / duration));
             qCDebug(lcSound) << "Music fell behind by" << now - m_nextStep << "s, skipping" << missed
                              << "steps";
             m_step += missed;
